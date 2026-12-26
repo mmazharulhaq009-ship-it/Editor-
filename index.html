@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MMA Beat Editor</title>
+<style>
+body{margin:0 auto;max-width:480px;padding:16px;background:#111318;color:#eee;font:16px system-ui}
+label{display:block;margin:12px 0 4px;color:#aab}
+input,select,button,a.btn{box-sizing:border-box;width:100%;padding:12px;font:inherit;border-radius:8px;border:1px solid #444;background:#1b1f29;color:#eee}
+button,a.btn{display:block;text-align:center;text-decoration:none;margin-top:12px;background:#e8412c;border:0;font-weight:700}
+button:disabled{opacity:.4}
+canvas,#out{display:block;max-width:100%;max-height:60vh;margin:12px auto;background:#000}
+#pool video{position:fixed;left:0;top:0;width:2px;height:2px;opacity:.01;pointer-events:none}
+</style></head><body>
+<h2>MMA Beat Editor</h2>
+<label>Music (1 audio file)</label><input id="audio" type="file" accept="audio/*">
+<audio id="ap" controls hidden style="width:100%"></audio>
+<label>Music start (seconds)</label><input id="aS" type="number" min="0" step=".1" value="0"><button type="button" id="aSb">Use current time as start</button>
+<label>Music end (empty = full)</label><input id="aE" type="number" min="0" step=".1"><button type="button" id="aEb">Use current time as end</button>
+<label>Clips (select several)</label><input id="clips" type="file" accept="video/*" multiple>
+<label>Preset</label><select id="preset"></select>
+<label>Format</label><select id="size"><option value="720x1280">9:16 Reels / TikTok</option><option value="1280x720">16:9 YouTube</option></select>
+<label>Fit</label><select id="fit"><option value="cover">Fill screen (crops edges)</option><option value="contain">Full frame (blurred background)</option></select>
+<label>Max length (seconds)</label><input id="len" type="number" value="30" min="5" max="90">
+<label>BPM (leave empty for auto)</label><input id="bpm" type="number" placeholder="auto">
+<div id="list"></div>
+<div id="trim" hidden><video id="pv" controls playsinline muted style="width:100%;max-height:40vh"></video><button id="mark" type="button">Start this clip from here</button><button id="markE" type="button">End this clip here</button></div>
+<label><input id="mix" type="checkbox" style="width:auto"> Shuffle clip order</label>
+<label>Color filter</label><select id="look"><option value="">Preset default</option><option value="grayscale(1) contrast(1.4)">Black and white</option><option value="contrast(1.3) saturate(.8) hue-rotate(12deg)">Cold</option><option value="contrast(1.25) sepia(.35) saturate(1.3)">Warm</option><option value="none">No filter</option><option value="filmic">Filmic: warm highlights, moody shadows</option></select>
+<label>Transition</label><select id="trans"><option value="mix">Mix all</option><option value="whip">Whip pan</option><option value="zoom">Blur flash zoom</option><option value="split">Split slide</option><option value="none">Hard cut</option></select>
+<label>Slow zoom (Ken Burns)</label><select id="kb"><option value="alt">Alternate in and out</option><option value="in">Push in</option><option value="out">Pull out</option><option value="off">Off</option></select>
+<label>Title animation</label><select id="anim"><option value="fade">Fade</option><option value="glow">Glow</option><option value="slide">Slide</option><option value="track">Tracking</option></select>
+<label><input id="bounce" type="checkbox" style="width:auto"> Impact bounce on beats</label>
+<label><input id="sharp" type="checkbox" style="width:auto"> Sharpen (slower on weak phones)</label>
+<svg width="0" height="0"><filter id="sh"><feConvolveMatrix order="3" preserveAlpha="true" kernelMatrix="0 -.5 0 -.5 3 -.5 0 -.5 0"/></filter></svg>
+<label>Shake strength</label><input id="kShake" type="range" min="0" max="2" step=".1" value="1">
+<label>Zoom strength</label><input id="kZoom" type="range" min="0" max="2" step=".1" value="1">
+<label>Flash strength</label><input id="kFlash" type="range" min="0" max="1" step=".1" value="1">
+<label>Title text (first 3 seconds)</label><input id="title" maxlength="30" placeholder="KNOCKOUT OF THE YEAR">
+<label>Watermark</label><input id="mark2" maxlength="24" placeholder="@yourname">
+<label><input id="vig" type="checkbox" checked style="width:auto"> Dark edges (vignette)</label>
+<button id="scan">1. Detect beats</button>
+<button id="go" disabled>2. Render video</button>
+<p id="msg"></p><canvas id="cv" width="720" height="1280"></canvas>
+<video id="out" controls playsinline hidden></video><div id="links"></div><div id="pool"></div>
+<script>
+// ---- PRESETS: add your own here ----
+// every = beats per cut, pump = zoom, shake = pixels, flash = 0..1, fast/slow = speed ramp
+const PRESETS={
+ 'Phonk Knockout':{every:1,pump:.08,shake:34,flash:.85,fast:1.8,slow:.45,css:'contrast(1.4) saturate(.7) brightness(.92)'},
+ 'Walkout Hype':{every:4,pump:.05,shake:14,flash:.5,fast:1.2,slow:.7,css:'contrast(1.2) saturate(1.1)'},
+ 'Velocity Montage':{every:2,pump:.07,shake:18,flash:.5,fast:2.4,slow:.35,css:'contrast(1.25) saturate(1.15)'},
+ 'AMV / Fan Edit':{every:1,pump:.1,shake:20,flash:.7,fast:1.6,slow:.6,css:'contrast(1.2) saturate(1.45)'},
+ 'Clean Velocity':{every:2,pump:.03,shake:0,flash:0,fast:2,slow:.4,css:'contrast(1.1)'}
+};
+const $=id=>document.getElementById(id), say=t=>$('msg').textContent=t;
+for(const k in PRESETS)$('preset').add(new Option(k));
+let ac,buffer,analysis,starts=[],ends=[],picked=0;
+
+// ---- CLIP TRIM LIST ----
+$('clips').onchange=()=>{
+  const files=[...$('clips').files];starts=files.map(()=>0);ends=files.map(()=>0);
+  $('list').innerHTML='';$('trim').hidden=true;
+  files.forEach((f,i)=>{
+    const b=document.createElement('button');b.type='button';b.style.background='#1b1f29';
+    b.textContent=`Trim: ${f.name}`;
+    b.onclick=()=>{picked=i;URL.revokeObjectURL($('pv').src);$('pv').src=URL.createObjectURL(f);$('trim').hidden=false;$('pv').onloadedmetadata=()=>$('pv').currentTime=starts[i];};
+    $('list').append(b);
+  });
+};
+function label(){
+  $('list').children[picked].textContent=`${starts[picked].toFixed(1)}s to ${ends[picked]?ends[picked].toFixed(1)+'s':'end'}: ${$('clips').files[picked].name}`;
+}
+$('mark').onclick=()=>{starts[picked]=$('pv').currentTime;if(ends[picked]&&ends[picked]<=starts[picked])ends[picked]=0;label();};
+$('markE').onclick=()=>{const t=$('pv').currentTime;if(t<=starts[picked]+.3)return say('The end must be after the start.');ends[picked]=t;$('pv').pause();label();};
+$('audio').addEventListener('change',()=>{
+  const f=$('audio').files[0];if(!f)return;
+  $('ap').src=URL.createObjectURL(f);$('ap').hidden=false;$('aS').value=0;$('aE').value='';
+});
+$('aSb').onclick=()=>{$('aS').value=$('ap').currentTime.toFixed(1);$('go').disabled=true;};
+$('aEb').onclick=()=>{$('aE').value=$('ap').currentTime.toFixed(1);$('go').disabled=true;};
+function cut(buf,from,to){
+  const r=buf.sampleRate,a=Math.floor(from*r),b=Math.floor(to*r);
+  const out=ac.createBuffer(buf.numberOfChannels,b-a,r);
+  for(let c=0;c<buf.numberOfChannels;c++)out.copyToChannel(buf.getChannelData(c).subarray(a,b),c);
+  return out;
+}
+
+// ---- OVERLAYS ----
+function overlay(g,W,H,t,o){
+  if(o.vig){const r=g.createRadialGradient(W/2,H/2,Math.min(W,H)*.35,W/2,H/2,Math.max(W,H)*.7);r.addColorStop(0,'transparent');r.addColorStop(1,'rgba(0,0,0,.7)');g.fillStyle=r;g.fillRect(0,0,W,H);}
+  g.textAlign='center';
+  if(o.look==='filmic'){g.globalCompositeOperation='soft-light';g.fillStyle='rgba(255,140,50,.45)';g.fillRect(0,0,W,H);g.globalCompositeOperation='source-over';}
+  if(o.title&&t<3){g.save();
+    const inn=Math.min(1,t/.6);g.globalAlpha=Math.max(0,Math.min(inn,(3-t)/.4));
+    if(o.anim==='slide')g.translate(-((1-inn)**3)*W,0);
+    if(o.anim==='glow'){g.shadowColor='#ff3b2f';g.shadowBlur=20+15*Math.sin(t*8);}
+    if(o.anim==='track')g.letterSpacing=`${(1-inn)*W*.03}px`;g.font=`900 ${W*.075}px sans-serif`;g.lineWidth=W*.012;g.strokeStyle='#000';g.fillStyle='#fff';g.strokeText(o.title,W/2,H*.2,W*.9);g.fillText(o.title,W/2,H*.2,W*.9);g.restore();}
+  if(o.wm){g.font=`700 ${W*.035}px sans-serif`;g.fillStyle='rgba(255,255,255,.6)';g.fillText(o.wm,W/2,H*.93,W*.9);}
+}
+
+// ---- AUDIO ANALYSIS ----
+async function analyze(buf,manualBpm,maxLen){
+  const dur=Math.min(buf.duration,maxLen), sr=buf.sampleRate;
+  const off=new OfflineAudioContext(1,Math.floor(dur*sr),sr);
+  const src=off.createBufferSource(), lp=off.createBiquadFilter();
+  src.buffer=buf; lp.type='lowpass'; lp.frequency.value=150;
+  src.connect(lp).connect(off.destination); src.start();
+  const d=(await off.startRendering()).getChannelData(0);
+  const hop=Math.round(sr/100), rate=sr/hop, env=[];
+  for(let i=0;i+hop<=d.length;i+=hop){let s=0;for(let j=i;j<i+hop;j++)s+=d[j]*d[j];env.push(Math.sqrt(s/hop));}
+  const on=env.map((v,i)=>Math.max(0,v-(env[i-1]||0)));
+  // tempo: autocorrelation of onsets
+  let lag=0,best=0;
+  for(let l=Math.floor(rate*60/180);l<=Math.ceil(rate*60/70);l++){
+    let s=0;for(let i=l;i<on.length;i++)s+=on[i]*on[i-l];
+    if(s>best){best=s;lag=l;}
+  }
+  const energy=on.reduce((a,v)=>a+v*v,0), weak=!energy||best/energy<.1;
+  const period=manualBpm?rate*60/manualBpm:(weak?rate/2:lag);
+  let phase=0,top=-1;
+  for(let p=0;p<period;p++){let s=0;for(let x=p;x<on.length;x+=period)s+=on[Math.round(x)]||0;if(s>top){top=s;phase=p;}}
+  const beats=[];
+  for(let x=phase;x<env.length;x+=period){
+    const i=Math.round(x); let k=i;
+    for(let j=i-5;j<=i+5;j++)if((on[j]||0)>(on[k]||0))k=j;
+    const power=Math.max(...env.slice(k,k+15),0);
+    const before=env.slice(Math.max(0,k-100),k), avg=before.reduce((a,v)=>a+v,0)/(before.length||1);
+    beats.push({t:k/rate,power,jump:power-avg});
+  }
+  // drops = strongest bass jumps, at least 3 s apart
+  const drops=[];
+  [...beats].sort((a,b)=>b.jump-a.jump).forEach(b=>{
+    if(b.jump>0&&drops.length<Math.ceil(dur/8)&&drops.every(x=>Math.abs(x-b.t)>3))drops.push(b.t);
+  });
+  return {dur,beats:beats.map(b=>b.t),drops,bpm:Math.round(rate*60/period),weak:weak&&!manualBpm};
+}
+
+// ---- TIMELINE ----
+function buildTimeline(a,p){
+  const cuts=[0]; let n=0;
+  for(const t of a.beats){
+    const drop=a.drops.includes(t), last=cuts[cuts.length-1];
+    n++;
+    if(drop&&t-last<.4&&cuts.length>1)cuts[cuts.length-1]=t;
+    else if((drop||n>=p.every)&&t-last>=.4){cuts.push(t);n=0;}
+  }
+  if(a.dur-cuts[cuts.length-1]<.4&&cuts.length>1)cuts.pop();
+  cuts.push(a.dur);
+  return cuts.slice(0,-1).map((t,i)=>{
+    const end=cuts[i+1], drop=a.drops.includes(t);
+    return {start:t,end,drop,speed:drop?p.slow:a.drops.includes(end)?p.fast:1};
+  });
+}
+
+$('scan').onclick=async()=>{
+  const f=$('audio').files[0]; if(!f)return say('Choose a music file first.');
+  $('go').disabled=true; say('Analysing audio...');
+  try{
+    ac=ac||new AudioContext();
+    buffer=await ac.decodeAudioData(await f.arrayBuffer());
+    const from=+$('aS').value||0,to=Math.min(+$('aE').value||buffer.duration,buffer.duration);
+    if(to-from<3)return say('The music part must be at least 3 seconds long.');
+    $('ap').pause();buffer=cut(buffer,from,to);
+    analysis=await analyze(buffer,+$('bpm').value,+$('len').value||30);
+    say(`${analysis.bpm} BPM, ${analysis.beats.length} beats, ${analysis.drops.length} drops.`+(analysis.weak?' No clear drums: using a steady grid. You can type a BPM.':''));
+    $('go').disabled=false;
+  }catch(e){say('This audio could not be read. Try an MP3 or M4A.');}
+};
+['audio','bpm','len','aS','aE'].forEach(id=>$(id).onchange=()=>$('go').disabled=true);
+
+// ---- CLIP LOADING ----
+const once=(el,ev)=>new Promise((ok,no)=>{
+  const t=setTimeout(()=>no(Error('clip timeout')),8000);
+  el.addEventListener(ev,()=>{clearTimeout(t);ok();},{once:true});
+  el.addEventListener('error',()=>{clearTimeout(t);no(Error('unsupported clip'));},{once:true});
+});
+async function prepare(v,clip,seg){
+  v.pause();
+  if(v.src!==clip.url){const w=once(v,'loadeddata');v.src=clip.url;v.load();await w;}
+  const need=(seg.end-seg.start)*seg.speed;
+  const end=Math.min(clip.out||v.duration,v.duration),len=Math.max(.1,end-clip.in);
+  if(clip.pos+need>end)clip.pos=clip.in;
+  // short clip: slow it down to fill the beat, then loop
+  v.rate=Math.max(.3,seg.speed*Math.min(1,len/need));
+  v.loop=true;
+  if(Math.abs(v.currentTime-clip.pos)>.02){const w=once(v,'seeked');v.currentTime=clip.pos;await w;}
+  clip.pos+=need;
+}
+
+// ---- DRAWING + EFFECTS ----
+function draw(g,v,W,H,p,fit,age,isDrop){
+  if(v.readyState<2||v.seeking)return false; // hold last frame
+  const hit=isDrop?Math.max(0,1-age/.3):0;
+  const zoom=1+(p.kbz||0)+p.pump*Math.exp(-age*10)+(p.shake?hit*.08:0);
+  const dx=(Math.random()-.5)*2*p.shake*hit, dy=(Math.random()-.5)*2*p.shake*hit+(p.bounce?H*.025*Math.sin(age*35)*Math.exp(-age*9):0);
+  const put=(mode,z,filter)=>{
+    const s=(mode==='cover'?Math.max:Math.min)(W/v.videoWidth,H/v.videoHeight)*z;
+    const w=v.videoWidth*s,h=v.videoHeight*s;
+    g.filter=filter;g.drawImage(v,(W-w)/2+dx,(H-h)/2+dy,w,h);g.filter='none';
+  };
+  g.fillStyle='#000';g.fillRect(0,0,W,H);
+  if(fit==='contain')put('cover',1.15,'blur(18px) brightness(.45)');
+  put(fit,zoom+(fit==='cover'?p.shake*hit*2/Math.min(W,H):0),p.css);
+  if(isDrop&&age<.07){g.fillStyle=`rgba(255,255,255,${p.flash})`;g.fillRect(0,0,W,H);}
+  return true;
+}
+
+// ---- TRANSITIONS ----
+function transition(g,prev,now,W,H,q,kind){
+  const e=1-(1-q)**3;
+  if(kind==='whip'){
+    g.fillStyle='#000';g.fillRect(0,0,W,H);
+    for(let k=0;k<4;k++){const blur=k*(1-q)*W*.05;g.globalAlpha=1/(k+1);
+      g.drawImage(prev,-e*W-blur,0);g.drawImage(now,(1-e)*W-blur,0);}
+  }else if(kind==='zoom'){
+    const z=1+(1-e)*.6;g.filter=`blur(${(1-q)*16}px) brightness(${1+(1-q)*1.5})`;
+    g.drawImage(now,(W-W*z)/2,(H-H*z)/2,W*z,H*z);
+  }else if(kind==='split'){
+    g.drawImage(prev,0,0,W/2,H,-e*W/2,0,W/2,H);
+    g.drawImage(prev,W/2,0,W/2,H,W/2+e*W/2,0,W/2,H);
+  }
+  g.globalAlpha=1;g.filter='none';
+}
+
+// ---- RENDER (real time) ----
+$('go').onclick=async()=>{
+  const files=[...$('clips').files]; if(!files.length)return say('Choose video clips first.');
+  $('go').disabled=$('scan').disabled=true;
+  const base=PRESETS[$('preset').value], fit=$('fit').value;
+  const p={...base,shake:base.shake*$('kShake').value,pump:base.pump*$('kZoom').value,flash:base.flash*$('kFlash').value,css:$('look').value==='filmic'?'contrast(1.35) saturate(.85) brightness(.9)':$('look').value||base.css,bounce:$('bounce').checked};
+  if($('sharp').checked)p.css=(p.css==='none'?'':p.css)+' url(#sh)';
+  const o={title:$('title').value.trim().toUpperCase(),wm:$('mark2').value.trim(),vig:$('vig').checked,anim:$('anim').value,look:$('look').value};
+  const [W,H]=$('size').value.split('x').map(Number), cv=$('cv'), g=cv.getContext('2d');
+  cv.width=W;cv.height=H;
+  const layer=()=>{const c=document.createElement('canvas');c.width=W;c.height=H;return c;};
+  const now=layer(),prev=layer();let shot=-1;
+  const clips=files.map((f,i)=>({url:URL.createObjectURL(f),pos:starts[i]||0,in:starts[i]||0,out:ends[i]||0}));
+  if($('mix').checked)clips.sort(()=>Math.random()-.5);
+  const vids=[0,1].map(()=>{const v=document.createElement('video');v.muted=true;v.playsInline=true;v.preload='auto';$('pool').append(v);return v;});
+  let lock,rec,music;
+  try{
+    await ac.resume();
+    lock=await navigator.wakeLock?.request('screen').catch(()=>null);
+    const tl=buildTimeline(analysis,p);
+    say('Loading clips...');
+    await prepare(vids[0],clips[0],tl[0]);
+    const dest=ac.createMediaStreamDestination();
+    music=ac.createBufferSource();music.buffer=buffer;music.connect(dest);music.connect(ac.destination);
+    const stream=new MediaStream([...cv.captureStream(30).getVideoTracks(),...dest.stream.getAudioTracks()]);
+    const mime=['video/mp4;codecs=avc1.42E01F,mp4a.40.2','video/mp4','video/webm;codecs=vp8,opus','video/webm'].find(m=>MediaRecorder.isTypeSupported(m));
+    rec=new MediaRecorder(stream,{mimeType:mime,videoBitsPerSecond:8e6});
+    const chunks=[];rec.ondataavailable=e=>chunks.push(e.data);
+    const stopped=new Promise(ok=>rec.onstop=ok);
+    draw(g,vids[0],W,H,p,fit,9,false);
+    rec.start(1000);
+    const t0=ac.currentTime+.1;music.start(t0,0,analysis.dur);
+    let i=-1,cur=1,next=null,failed=null;
+    await new Promise((done,fail)=>{
+      const frame=()=>{
+        const t=Math.max(0,ac.currentTime-t0);
+        if(document.hidden)return fail(Error('Keep this screen open while rendering'));
+        if(failed)return fail(failed);
+        if(t>=analysis.dur)return done();
+        if(i<0||t>=tl[i].end){
+          vids[cur].pause();i++;cur=1-cur;
+          vids[cur].playbackRate=vids[cur].rate;vids[cur].play().catch(()=>{});
+          next=i+1<tl.length?i+1:null;
+        }else if(next!==null){ // load the next clip on the spare player
+          const n=next;next=null;
+          prepare(vids[1-cur],clips[n%clips.length],tl[n]).catch(e=>failed=e);
+        }
+        const beat=analysis.beats.filter(b=>b<=t).pop()??0;
+        if(i!==shot){prev.getContext('2d').drawImage(now,0,0);shot=i;}
+        const q=(t-tl[i].start)/(tl[i].end-tl[i].start),mode=$('kb').value;
+        p.kbz=mode==='off'?0:.12*(mode==='in'||(mode==='alt'&&i%2===0)?q:1-q);
+        if(draw(g,vids[cur],W,H,p,fit,t-beat,tl[i].drop&&t-tl[i].start<.3)){
+          now.getContext('2d').drawImage(cv,0,0);
+          const tr=(t-tl[i].start)/.22,sel=$('trans').value;
+          if(i>0&&tr<1&&sel!=='none')transition(g,prev,now,W,H,tr,sel==='mix'?['whip','zoom','split'][i%3]:sel);
+          overlay(g,W,H,t,o);
+        }
+        say(`Rendering ${Math.round(t/analysis.dur*100)}%`);
+        requestAnimationFrame(frame);
+      };
+      // rAF stops when hidden, so listen for that too
+      document.onvisibilitychange=()=>document.hidden&&fail(Error('Keep this screen open while rendering'));
+      frame();
+    });
+    rec.stop();await stopped;
+    const ext=mime.includes('mp4')?'mp4':'webm';
+    const file=new File(chunks,`mma-edit.${ext}`,{type:'video/'+ext});
+    const url=URL.createObjectURL(file);
+    $('out').src=url;$('out').hidden=false;
+    $('links').innerHTML=`<a class="btn" href="${url}" download="${file.name}">Download ${ext.toUpperCase()}</a>`;
+    if(navigator.canShare?.({files:[file]})){
+      const b=document.createElement('button');b.textContent='Share';b.onclick=()=>navigator.share({files:[file]}).catch(()=>{});$('links').append(b);
+    }
+    say('Done.');
+  }catch(e){
+    if(rec&&rec.state!=='inactive')rec.stop();
+    say('Render stopped: '+e.message);
+  }finally{
+    try{music.stop();}catch(e){}
+    document.onvisibilitychange=null;
+    vids.forEach(v=>{v.pause();v.remove();});
+    clips.forEach(c=>URL.revokeObjectURL(c.url));
+    lock?.release();
+    $('go').disabled=$('scan').disabled=false;
+  }
+};
+</script></body></html>
